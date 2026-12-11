@@ -59,8 +59,13 @@ try {
     $existing = Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
         $_.CommandLine -match '\bgateway\b' -and $_.CommandLine -match $portArgument
     }
-    if ($listener -or $existing) {
-        Write-Output 'DEGRADED existing listener or Gateway process; holding launch'
+    if ($listener) {
+        $rpc = if (Test-GatewayRpc) { 'RPC passed' } else { 'RPC failed' }
+        Write-Output "DEGRADED readiness failed; $rpc; existing listener, holding launch"
+        exit 2
+    }
+    if ($existing) {
+        Write-Output 'DEGRADED existing Gateway process; holding launch'
         exit 2
     }
 
@@ -76,6 +81,7 @@ try {
     Set-Content -LiteralPath $attempt -Value $now -Encoding ascii
     Start-Process -FilePath 'wscript.exe' -ArgumentList ('"{0}"' -f $launcherFile) -WindowStyle Hidden
     Write-Output 'START requested; readiness and RPC will be checked on the next watchdog invocation'
+    exit 0
 } finally {
     if ($held) { $lock.ReleaseMutex() }
     $lock.Dispose()
