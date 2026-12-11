@@ -159,9 +159,12 @@ def _private_registry(path, info):
             raise CandidateError("MCP registry must be owned by the current user with no group or other access (0600).")
         return
     # The path is data in an environment variable, never interpolated into PowerShell code.
+    # Read through .NET: a parent pwsh process can provide a PSModulePath that
+    # prevents Windows PowerShell from autoloading the Get-Acl cmdlet module.
     script = """
 $ErrorActionPreference = 'Stop'
-$acl = Get-Acl -LiteralPath $env:MI_CANDIDATE_REGISTRY_CHECK
+$sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
+$acl = [System.IO.File]::GetAccessControl($env:MI_CANDIDATE_REGISTRY_CHECK, $sections)
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
 if ($owner -ne $me) { exit 21 }
