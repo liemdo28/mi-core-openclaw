@@ -29,7 +29,11 @@ function Get-CimInstance {
     }
 }
 function Start-Process { Add-Content (Join-Path $Root 'launches') 'start' }
-& $Watchdog -Port 27891 -StateDirectory $Root -Launcher (Join-Path $Root 'launcher.vbs') -OpenClawExecutable Test-OpenClaw
+function Test-Alert([string]$Kind, [string]$Detail) {
+    if (Test-Path (Join-Path $Root 'alert-fails')) { throw 'delivery failed' }
+    Add-Content (Join-Path $Root 'alerts') $Kind
+}
+& $Watchdog -Port 27891 -StateDirectory $Root -Launcher (Join-Path $Root 'launcher.vbs') -OpenClawExecutable Test-OpenClaw -AlertCommand Test-Alert
 exit $LASTEXITCODE
 """
 
@@ -69,3 +73,37 @@ class GatewayWatchdogTests(unittest.TestCase):
         self.watchdog("offline", "START requested")
         self.watchdog("offline", "SKIP restart backoff")
         self.assertEqual((self.root / "launches").read_text().splitlines(), ["start"])
+
+    def alerts(self):
+        path = self.root / "alerts"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_stuck_process_alerts_once_then_reports_recovery(self):
+        self.watchdog("starting", "holding launch (1)", 2)
+        self.watchdog("starting", "holding launch (2)", 2)
+        self.assertEqual(self.alerts(), [])
+        self.watchdog("starting", "ALERT port closed", 2)
+        self.watchdog("starting", "holding launch (4)", 2)
+        self.assertEqual(self.alerts(), ["stuck"])
+        self.watchdog("ready", "RECOVERED notice sent")
+        self.assertEqual(self.alerts(), ["stuck", "recovered"])
+        self.watchdog("ready", "PASS readiness and RPC")
+        self.assertEqual(self.alerts(), ["stuck", "recovered"])
+        self.assertFalse((self.root / "launches").exists())
+
+    def test_open_port_resets_hold_count(self):
+        self.watchdog("starting", "holding launch (1)", 2)
+        self.watchdog("starting", "holding launch (2)", 2)
+        self.watchdog("listener", "holding launch", 2)
+        self.watchdog("starting", "holding launch (1)", 2)
+        self.assertEqual(self.alerts(), [])
+
+    def test_failed_alert_is_retried(self):
+        (self.root / "alert-fails").touch()
+        for _ in range(2):
+            self.watchdog("starting", "holding launch", 2)
+        self.watchdog("starting", "notice failed", 2)
+        (self.root / "alert-fails").unlink()
+        self.watchdog("starting", "notice sent", 2)
+        self.watchdog("starting", "holding launch (5)", 2)
+        self.assertEqual(self.alerts(), ["stuck"])
