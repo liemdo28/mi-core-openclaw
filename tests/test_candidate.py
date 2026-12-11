@@ -38,8 +38,7 @@ class CandidateTests(unittest.TestCase):
         cls.private_temp = tempfile.TemporaryDirectory()
         cls.base = Path(cls.private_temp.name).resolve()
         # On Windows chmod does not establish confidentiality. Exercise the actual
-        # ACL helper once; child registry files inherit user/SYSTEM-only access.
-        # Their owner must still be set explicitly after creation on elevated runners.
+        # ACL helper; every newly created nested entry is secured independently.
         candidate.secure_state(cls.base)
 
     @classmethod
@@ -50,6 +49,7 @@ class CandidateTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=self.base)
         self.root = Path(self.temp.name).resolve()
         self.addCleanup(self.temp.cleanup)
+        candidate.secure_state(self.root)
         self.environment = patch.dict(os.environ, {key: "" for key in SELECTORS})
         self.environment.start()
         self.addCleanup(self.environment.stop)
@@ -58,11 +58,10 @@ class CandidateTests(unittest.TestCase):
         path = self.root / "private-registry.json"
         if raw is None:
             raw = json.dumps({"servers": servers or {"work": remote_server()}})
+        if not path.exists():
+            path.touch(mode=0o600)
+            candidate._secure_windows_entry(path)
         path.write_text(raw, encoding="utf-8")
-        if os.name != "nt":
-            path.chmod(0o600)
-        else:
-            candidate._set_windows_owner(path)
         return path
 
     def arguments(self, **changes):
@@ -91,16 +90,33 @@ class CandidateTests(unittest.TestCase):
         def diagnostic_run(*call_args, **call_kwargs):
             result = real_run(*call_args, **call_kwargs)
             checked_path = call_kwargs.get("env", {}).get("MI_CANDIDATE_REGISTRY_CHECK")
-            if checked_path and result.returncode not in (0, 21, 22):
+            if checked_path and result.returncode:
                 self.assertTrue(Path(checked_path).resolve().is_relative_to(self.root),
                                 "ACL diagnostics must stay inside the synthetic fixture.")
                 def bounded(value, limit):
                     if isinstance(value, bytes):
                         value = value.decode("utf-8", errors="replace")
                     return str(value or "")[:limit].replace(str(self.root), "<synthetic-root>")
+                # These wrappers surround positive checks only. A policy refusal
+                # is unexpected here too, so report the fixture's SID/rule facts.
+                snapshot_script = """
+$ErrorActionPreference = 'Stop'
+$sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
+$acl = [System.IO.File]::GetAccessControl($env:MI_CANDIDATE_REGISTRY_CHECK, $sections)
+[Console]::Out.WriteLine('Owner=' + $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value)
+[Console]::Out.WriteLine('Protected=' + $acl.AreAccessRulesProtected)
+foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+  [Console]::Out.WriteLine($rule.IdentityReference.Value + ' ' + $rule.AccessControlType + ' ' + $rule.FileSystemRights + ' Inherited=' + $rule.IsInherited)
+}
+"""
+                snapshot = real_run([str(candidate._windows_system() / "WindowsPowerShell" / "v1.0" / "powershell.exe"),
+                                     "-NoProfile", "-NonInteractive", "-Command", snapshot_script],
+                                    env=call_kwargs["env"], capture_output=True, timeout=10)
                 self.fail("Synthetic PowerShell ACL validation failed: "
                           f"exit={result.returncode}; stderr={bounded(result.stderr, 6000)!r}; "
-                          f"stdout={bounded(result.stdout, 1000)!r}")
+                          f"stdout={bounded(result.stdout, 1000)!r}; "
+                          f"acl={bounded(snapshot.stdout, 4000)!r}; "
+                          f"acl_error={bounded(snapshot.stderr, 2000)!r}")
             return result
 
         with patch.object(candidate.subprocess, "run", side_effect=diagnostic_run):
@@ -309,12 +325,12 @@ class CandidateTests(unittest.TestCase):
                 self.provision()
         self.assertFalse((self.root / "candidate").exists())
 
-    def test_owner_setup_failure_happens_before_private_content_is_written(self):
+    def test_acl_setup_failure_happens_before_private_content_is_written(self):
         root = self.root / "candidate"
         root.mkdir()
         path = root / "private.json"
         owned = {root: candidate._identity(root)}
-        with patch.object(candidate, "_set_windows_owner", side_effect=OSError("ownership failed")):
+        with patch.object(candidate, "_secure_windows_entry", side_effect=OSError("ACL setup failed")):
             with self.assertRaises(OSError):
                 candidate._write_private(path, "synthetic-private-content", owned)
         self.assertEqual(path.read_bytes(), b"")

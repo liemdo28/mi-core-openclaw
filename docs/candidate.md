@@ -25,7 +25,7 @@ python (Join-Path $RepoRoot 'src/candidate.py') --state-dir $CandidateRoot --por
 if ($LASTEXITCODE -ne 0) { throw 'Candidate creation failed; stop here.' }
 ```
 
-Trên POSIX, root/workspace có mode `0700`, file `0600`. Trên Windows, ACL user hiện tại và SYSTEM được thiết lập trước khi ghi token; các entry vừa tạo được đặt owner là user hiện tại. Kế thừa DACL không bảo đảm kế thừa owner, đặc biệt khi process chạy elevated. Trình tạo không đổi owner/ACL của registry nguồn. Nếu ghi lỗi, trình tạo dọn những entry do chính lượt đó tạo; không xóa entry lạ hay đường dẫn đã bị thay thế. Nếu còn thư mục sau lỗi, operator kiểm tra riêng phần còn lại trước khi chạy lại bằng đường dẫn mới. Đây là cách ly state bằng đường dẫn/quyền tệp, không phải sandbox hệ điều hành cho chương trình MCP.
+Trên POSIX, root/workspace có mode `0700`, file `0600`. Trên Windows, mọi root/workspace/file vừa tạo được đặt owner là user hiện tại và DACL được bảo vệ chỉ có user/SYSTEM, trước khi ghi nội dung riêng. Trình tạo thay đúng DACL của entry mới, không dựa vào quyền kế thừa hoặc chỉ xóa vài grant đã biết; nó không đổi owner/ACL của registry nguồn. Nếu ghi lỗi, trình tạo dọn những entry do chính lượt đó tạo; không xóa entry lạ hay đường dẫn đã bị thay thế. Nếu còn thư mục sau lỗi, operator kiểm tra riêng phần còn lại trước khi chạy lại bằng đường dẫn mới. Đây là cách ly state bằng đường dẫn/quyền tệp, không phải sandbox hệ điều hành cho chương trình MCP.
 
 ## Nhập MCP có chủ đích
 

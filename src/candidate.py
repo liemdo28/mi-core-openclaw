@@ -1,7 +1,6 @@
 """Create a private, isolated OpenClaw candidate; never read live configuration."""
 
 import argparse
-import csv
 from copy import deepcopy
 import json
 import os
@@ -114,41 +113,49 @@ def _windows_system():
     return Path(value) / "System32"
 
 
-def _windows_user_sid():
-    system = _windows_system()
-    result = subprocess.run([str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"],
-                            capture_output=True, text=True, check=True, timeout=10)
-    rows = list(csv.reader(result.stdout.splitlines()))
-    sid = rows[0][1] if rows and len(rows[0]) > 1 else ""
-    if not re.fullmatch(r"S-1-(?:\d+-)+\d+", sid):
-        raise CandidateError("Could not identify the Windows user SID.")
-    return sid
+def _secure_windows_entry(path, *, directory=False):
+    """Replace owner/DACL only on an entry we created, never an imported registry.
 
-
-def _set_windows_owner(path, sid=None):
-    """Set owner only for an entry we just created, never an imported registry.
-
-    An elevated Windows token may default new objects to Administrators ownership.
-    Inheriting a private DACL does not inherit the parent directory's owner.
+    Fresh Windows directories can have explicit Administrators grants even under
+    a private parent. A new protected descriptor removes every inherited/explicit
+    grant and installs only current-user/SYSTEM access in one ACL update.
     """
     if os.name != "nt":
         return
-    sid = _windows_user_sid() if sid is None else sid
-    subprocess.run([str(_windows_system() / "icacls.exe"), str(path), "/setowner", f"*{sid}"],
-                   capture_output=True, check=True, timeout=10)
+    # Numeric SIDs and fixed SDDL fragments avoid account-name translation and
+    # PowerShell module autoload. Paths are data, not interpolated script text.
+    script = """
+$ErrorActionPreference = 'Stop'
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$isDirectory = $env:MI_CANDIDATE_ACL_DIRECTORY -eq '1'
+$inheritance = ''
+if ($isDirectory) { $inheritance = 'OICI' }
+$sddl = 'O:' + $sid + 'D:P(A;' + $inheritance + ';FA;;;' + $sid + ')(A;' + $inheritance + ';FA;;;S-1-5-18)'
+$sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
+if ($isDirectory) {
+  $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+  $acl.SetSecurityDescriptorSddlForm($sddl, $sections)
+  [System.IO.Directory]::SetAccessControl($env:MI_CANDIDATE_ACL_CREATE, $acl)
+} else {
+  $acl = [System.Security.AccessControl.FileSecurity]::new()
+  $acl.SetSecurityDescriptorSddlForm($sddl, $sections)
+  [System.IO.File]::SetAccessControl($env:MI_CANDIDATE_ACL_CREATE, $acl)
+}
+exit 0
+"""
+    env = os.environ.copy()
+    env["MI_CANDIDATE_ACL_CREATE"] = str(path)
+    env["MI_CANDIDATE_ACL_DIRECTORY"] = "1" if directory else "0"
+    subprocess.run([str(_windows_system() / "WindowsPowerShell" / "v1.0" / "powershell.exe"),
+                    "-NoProfile", "-NonInteractive", "-Command", script],
+                   env=env, capture_output=True, check=True, timeout=10)
 
 
 def secure_state(root):
     if os.name != "nt":
         root.chmod(0o700)
         return
-    system = _windows_system()
-    sid = _windows_user_sid()
-    tool = str(system / "icacls.exe")
-    for args in (["/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"],
-                 ["/remove:g", "*S-1-3-4", "*S-1-5-32-544"]):
-        subprocess.run([tool, str(root), *args], capture_output=True, check=True, timeout=10)
-    _set_windows_owner(root, sid)
+    _secure_windows_entry(root, directory=True)
 
 
 def _private_registry(path, info):
@@ -465,7 +472,7 @@ def _write_private(path, content, owned):
     with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
         info = os.fstat(handle.fileno())
         owned[path] = (info.st_dev, info.st_ino)
-        _set_windows_owner(path)
+        _secure_windows_entry(path)
         handle.write(content)
         handle.flush()
         os.fsync(handle.fileno())
@@ -504,7 +511,7 @@ def provision(args):
             _guard(owned, root)
             workspace.mkdir(mode=0o700)
             owned[workspace] = _identity(workspace)
-            _set_windows_owner(workspace)
+            secure_state(workspace)
             policy = SPECIALIST_POLICY if directory == "specialist" else ANALYST_POLICY if directory == "analyst" else PRIVATE_POLICY
             _write_private(workspace / "AGENTS.md", policy + "\n", owned)
         _write_private(root / "workspace" / "SOUL.md", "Be concise, practical and clear about uncertainty.\n", owned)
