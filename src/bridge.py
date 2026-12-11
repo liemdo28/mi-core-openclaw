@@ -362,7 +362,11 @@ def read_asana_scope(args):
     if operation == 'identity':
         result = principal()
     elif operation == 'task':
-        result = task_with_link(read('task', id=args['task'])['data'])
+        task = read('task', id=args['task'])['data']
+        result = task_with_link({
+            key: task[key] for key in ('gid', 'name', 'completed', 'due_on', 'assignee', 'projects', 'modified_at')
+            if key in task
+        })
     elif operation == 'project_tasks':
         projects = args['projects']
         if len({entry['project'] for entry in projects}) != len(projects):
@@ -429,7 +433,7 @@ TOOLS = [
     {'name': 'mi_read_connected_account', 'description': 'Read a saved account on owner request. Query is Gmail search, Drive filename fragment, Asana project ID, or GitHub owner/repo. Only Gmail accepts page_size and page_token. Use next_page_token with the same account, query and size. Gmail source links expect the connected mailbox in slot 0. No remote writes.', 'inputSchema': {'type': 'object', 'properties': {'provider': {'type': 'string', 'enum': ['gmailread', 'drive', 'asana', 'github']}, 'account': {'type': 'string'}, 'query': {'type': 'string', 'minLength': 1, 'maxLength': 200}, 'page_size': {'type': 'integer', 'minimum': 1, 'maximum': 20}, 'page_token': {'type': 'string', 'minLength': 1, 'maxLength': 4000}}, 'required': ['provider', 'account', 'query'], 'additionalProperties': False}},
     {
         'name': 'mi_read_asana_scope',
-        'description': 'Read a saved Asana account on owner request. identity identifies the connected user and workspaces. projects and assigned_tasks require workspace and support offset. assigned_tasks is scoped to the connected user. project_tasks requires up to 8 distinct project IDs with per-project offsets. task requires a task ID. Paginate using next_offset for the same request scope. No remote writes.',
+        'description': 'Read a saved Asana account on owner request. identity identifies the connected user and workspaces. projects and assigned_tasks require workspace and support offset. assigned_tasks is scoped to the connected user. project_tasks requires up to 8 distinct project IDs with per-project offsets. task requires a task ID and reads only task metadata. Paginate using next_offset for the same request scope. No remote writes.',
         'inputSchema': {
             'type': 'object', 'additionalProperties': False,
             'required': ['account', 'operation'],

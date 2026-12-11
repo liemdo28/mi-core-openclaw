@@ -84,6 +84,15 @@ class ReadPagingTests(unittest.TestCase):
                                           'offset': 'continuation', 'limit': 10})
         self.assertFalse(result['partial'])
 
+    def test_asana_task_returns_metadata_without_free_text_notes(self):
+        self.asana.read.return_value = {'data': {'data': {
+            'gid': '500', 'name': 'Fixture task', 'due_on': '2030-01-01',
+            'notes': 'Private free text', 'projects': [{'name': 'Fixture'}],
+        }}}
+        result = self.data(self.call('mi_read_asana_scope', operation='task', task='500'))
+        self.assertEqual(result['due_on'], '2030-01-01')
+        self.assertNotIn('notes', result)
+
     def test_rejects_mismatched_operation_scope_and_duplicate_projects(self):
         for args in (
             {'operation': 'identity', 'workspace': '123'},
