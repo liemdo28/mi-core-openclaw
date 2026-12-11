@@ -1,0 +1,3 @@
+# IANA zones are not provided by standard Windows Python installations.
+# Pinned to the dataset used by the cross-platform regression suite.
+tzdata==2026.6

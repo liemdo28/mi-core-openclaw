@@ -18,6 +18,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+if __package__:
+    from . import mcp_protocol
+else:
+    import mcp_protocol
+
 JOB = 'RAW-20261112'
 VN = timezone(timedelta(hours=7))
 HOME = Path(os.path.expanduser('~'))
@@ -36,14 +41,53 @@ CADENCE_DAYS = 3
 RUN_HOUR = 9
 STALE_DRAFTING = 2 * 3600
 DEFAULT_STATE = LOCAL / 'OpenClaw/mi-private-state/raw'
+DEFAULT_EXPORT = HOME / '.openclaw/workspace/raw'
+
+
+def state_key(state):
+    return hashlib.sha256(os.path.normcase(str(Path(state).resolve())).encode('utf-8')).hexdigest()[:16]
+
+
 IS_PROD = STATE.resolve() == DEFAULT_STATE.resolve()
 SANDBOX_LABEL = '[SANDBOX — BẢN THỬ, KHÔNG PHẢI RAW THẬT]'
 # Bản cho điện thoại: đặt trong workspace của Mi để Mi gửi kèm được (MEDIA:). Bản thử để riêng.
-EXPORT = Path(os.environ.get('RAW_EXPORT') or (HOME / '.openclaw/workspace/raw' if IS_PROD else HOME / '.openclaw/workspace/raw/_thu' / hashlib.sha256(str(STATE.resolve()).lower().encode()).hexdigest()[:10]))
+EXPORT = Path(os.environ.get('RAW_EXPORT') or (DEFAULT_EXPORT if IS_PROD else DEFAULT_EXPORT / '_thu' / state_key(STATE)))
 # Tin báo khi có bản nháp: kênh:mã người nhận (chỉ chủ). Bản thử mặc định không gửi.
 NOTIFY = os.environ.get('RAW_NOTIFY', '')
 # Khoá phiên Gateway tách theo môi trường: bản thử không bao giờ dùng chung ngữ cảnh với việc thật.
-ENV = os.environ.get('RAW_ENV') or ('prod' if IS_PROD else 'sandbox-' + hashlib.sha256(str(STATE.resolve()).lower().encode()).hexdigest()[:10])
+ENV = 'prod' if IS_PROD else 'sandbox-' + state_key(STATE)
+
+
+def validate_environment():
+    """Check configured paths before side effects, not against concurrent local races."""
+    global IS_PROD, ENV
+
+    def directory(value):
+        path = Path(value)
+        if not path.is_absolute():
+            raise ValueError('Project directories must be absolute')
+        try:
+            canonical = path.resolve()
+            if canonical != path or (path.exists() and not path.is_dir()):
+                raise ValueError('Project directories must not contain links or non-directory paths')
+        except (OSError, RuntimeError):
+            raise ValueError('Project directory cannot be validated') from None
+        return canonical
+
+    state, export = directory(STATE), directory(EXPORT)
+    production_state = DEFAULT_STATE.resolve()
+    production_export = DEFAULT_EXPORT.resolve()
+    is_production = state == production_state
+    if FAKE and is_production:
+        raise ValueError('Synthetic providers require a separate project state directory')
+    if not is_production:
+        reserved = production_export / '_thu' / state_key(state)
+        if (production_export.is_relative_to(export)
+                or (export.is_relative_to(production_export) and not export.is_relative_to(reserved))):
+            raise ValueError('Sandbox export overlaps another project export namespace')
+    IS_PROD = is_production
+    ENV = 'prod' if is_production else 'sandbox-' + state_key(state)
+    return {'production': is_production, 'environment': ENV}
 
 LABEL = {'done_legacy': 'Xong (Jarvis cũ)', 'needs_direction': 'Chờ người phụ trách chốt hướng', 'pending': 'Chờ đến hạn',
          'drafting': 'Đang làm', 'awaiting_review': 'Chờ người phụ trách duyệt', 'approved': 'Đã duyệt (chưa đăng)',
@@ -57,6 +101,7 @@ def sha(raw): return hashlib.sha256(raw).hexdigest()
 
 
 def db():
+    validate_environment()
     STATE.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(STATE / 'raw-job.sqlite', timeout=30)
     c.row_factory = sqlite3.Row
@@ -137,7 +182,7 @@ def init():
 
 
 # ---------------------------------------------------------------- điều khiển (từ kênh chat / CLI)
-def control(action, post=None, text=None, actor='chủ chiến dịch', channel='cli'):
+def control(action, post=None, text=None, actor='chủ chiến dịch', channel='cli', expected_revision=None):
     with tx() as c:
         j = job(c)
         if action == 'pause':
@@ -157,12 +202,18 @@ def control(action, post=None, text=None, actor='chủ chiến dịch', channel=
                                          'first_due': vn(base), 'note': 'Không chạy dồn bài lỡ; mỗi 3 ngày một bài.'}, None, actor, channel)
             msg = f'{JOB}: đã đổi hướng. Lên lại lịch {len(todo)} bài, bài đầu đến hạn {vn(base)}.'
         elif action in ('approve', 'reject', 'retry'):
+            if type(post) is not int or not 1 <= post <= 10:
+                raise ValueError('Cần số bài từ 1 đến 10')
             p = c.execute('SELECT * FROM posts WHERE post=?', (int(post),)).fetchone()
             if not p: raise ValueError('Không có bài này')
+            if type(expected_revision) is not int or expected_revision < 1:
+                raise ValueError('Cần phiên bản người dùng muốn thao tác (vN); không tự chọn phiên bản mới nhất')
+            if expected_revision != p['revision']:
+                raise ValueError(f'Phiên bản đã thay đổi: yêu cầu v{expected_revision}, hiện tại v{p["revision"]}. Hãy xem lại trước khi thao tác.')
             if action == 'approve':
                 if p['status'] != 'awaiting_review': raise ValueError(f'Bài {post} không ở trạng thái chờ duyệt ({LABEL.get(p["status"])})')
                 o = c.execute('SELECT qa_passed FROM outputs WHERE post=? AND revision=? ORDER BY id DESC LIMIT 1', (p['post'], p['revision'])).fetchone()
-                if not o or o['qa_passed'] != 1: raise ValueError(f'Bài {post} phiên bản {p["revision"]} chưa đạt QA — không duyệt được. Dùng /raw tuchoi {post} <góp ý> để làm lại.')
+                if not o or o['qa_passed'] != 1: raise ValueError(f'Bài {post} phiên bản {p["revision"]} chưa đạt QA — không duyệt được. Dùng /raw tuchoi {post} v{p["revision"]} <góp ý> để làm lại.')
                 c.execute("UPDATE posts SET status='approved',updated=? WHERE post=?", (now(), p['post']))
                 c.execute("UPDATE outputs SET status='approved' WHERE post=? AND revision=?", (p['post'], p['revision']))
                 log(c, 'approved', {'revision': p['revision'], 'publish': 'KHÔNG — quyền đăng vẫn tắt'}, p['post'], actor, channel)
@@ -204,7 +255,7 @@ def tick(at=None):
         if j['paused']: result = skip('Đang tạm dừng — bỏ qua lượt này.', 'tick_skipped_paused')
         elif not j['direction']: result = skip('Chờ người phụ trách chốt hướng — không làm bài.', 'tick_blocked_direction')
         elif c.execute("SELECT 1 FROM posts WHERE status='failed'").fetchone():
-            result = skip('Có bài lỗi chờ chủ chiến dịch cho thử lại (/raw thulai N) — không làm bài mới.', 'tick_blocked_failed')
+            result = skip('Có bài lỗi chờ chủ chiến dịch cho thử lại (/raw thulai N vR) — không làm bài mới.', 'tick_blocked_failed')
         elif c.execute("SELECT 1 FROM posts WHERE status IN ('awaiting_review','drafting','qa_failed')").fetchone():
             result = skip('Có bản đang chờ duyệt/QA trượt/đang làm — không làm bài mới.', 'tick_waiting_review')
         elif c.execute('SELECT 1 FROM outputs WHERE day=?', (today,)).fetchone():
@@ -233,16 +284,22 @@ def tick(at=None):
         out = produce(p, rev, folder, result['direction'], result['facts'], result['facts_sha'])
         with tx() as c:
             st = 'awaiting_review' if out['qa_passed'] else 'qa_failed'
-            c.execute("UPDATE posts SET status=?,error=NULL,lease=NULL,updated=? WHERE post=?", (st, now(), p['post']))
+            changed = c.execute("UPDATE posts SET status=?,error=NULL,lease=NULL,updated=? WHERE post=? AND revision=? AND status='drafting' AND lease=?", (st, now(), p['post'], rev, t)).rowcount
+            if changed != 1:
+                log(c, 'stale_worker_ignored', {'revision': rev, 'outcome': 'completed'}, p['post'])
+                return {'job': JOB, 'produced': False, 'post': p['post'], 'revision': rev, 'reason': 'Lượt chạy cũ đã mất quyền cập nhật trạng thái.'}
             c.execute("UPDATE outputs SET status=?,qa_passed=? WHERE post=? AND revision=?", (st, int(out['qa_passed']), p['post'], rev))
             log(c, 'draft_ready' if out['qa_passed'] else 'draft_qa_failed', {'revision': rev, 'qa_passed': out['qa_passed'], 'preview': out['preview'], 'publish': False}, p['post'])
         msg = {'job': JOB, 'produced': True, 'post': p['post'], 'revision': rev, **out}
     except Exception as error:
         with tx() as c:
-            c.execute("UPDATE posts SET status='failed',error=?,lease=NULL,updated=? WHERE post=?", (str(error)[:500], now(), p['post']))
+            changed = c.execute("UPDATE posts SET status='failed',error=?,lease=NULL,updated=? WHERE post=? AND revision=? AND status='drafting' AND lease=?", (str(error)[:500], now(), p['post'], rev, t)).rowcount
+            if changed != 1:
+                log(c, 'stale_worker_ignored', {'revision': rev, 'outcome': 'failed'}, p['post'])
+                return {'job': JOB, 'produced': False, 'post': p['post'], 'revision': rev, 'reason': 'Lỗi thuộc lượt chạy cũ; trạng thái mới được giữ nguyên.'}
             c.execute("UPDATE outputs SET status='failed' WHERE post=? AND revision=?", (p['post'], rev))
             log(c, 'draft_failed', str(error)[:500], p['post'])
-        msg = {'job': JOB, 'produced': False, 'post': p['post'], 'error': str(error)[:500]}
+        msg = {'job': JOB, 'produced': False, 'post': p['post'], 'revision': rev, 'error': str(error)[:500]}
     render()
     try: msg['notify'] = announce(msg)
     except Exception as err: msg['notify'] = 'failed: ' + str(err)[:200]
@@ -257,6 +314,7 @@ def gateway_token():
 
 
 def ask_mi(prompt, session):
+    validate_environment()
     if FAKE:
         return json.dumps({'title': 'Stockton Sushi Night: Dragon Roll & Garlic Edamame', 'slug': 'stockton-dragon-roll-night',
             'excerpt': 'A relaxed Stockton evening built around the Dragon Roll.', 'hero_copy': 'Stockton, meet your new favorite roll.',
@@ -272,6 +330,7 @@ def ask_mi(prompt, session):
 
 
 def make_image(prompt, target):
+    validate_environment()
     if FAKE:
         import base64
         target.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==') * 1)
@@ -313,6 +372,7 @@ def qa(article, facts, image):
 
 
 def produce(p, rev, folder, direction, facts, facts_sha):
+    validate_environment()
     folder.mkdir(parents=True, exist_ok=True)
     previous = []
     menu = '\n'.join(f'- {m["name"]}: {m["description"]} ({m.get("category", "")})' for m in facts['menu'])
@@ -423,7 +483,8 @@ def phone_pack(post):
 
 
 def notify(text, media=()):
-    if not NOTIFY or FAKE and not os.environ.get('RAW_NOTIFY'): return 'off'
+    if FAKE or not NOTIFY: return 'off'
+    validate_environment()
     channel, to = NOTIFY.split(':', 1)
     if not IS_PROD and not text.startswith(SANDBOX_LABEL):
         text = f'{SANDBOX_LABEL} {text}'
@@ -451,12 +512,12 @@ def announce(msg):
         if msg.get('image_error'): lines.append('Ảnh lỗi: ' + msg['image_error'][:150])
         lines.append(f'Mở tệp HTML đính kèm để xem bài + QA + nguồn.')
         if IS_PROD:
-            lines.append(f'Duyệt: /raw duyet {n} · Làm lại: /raw tuchoi {n} <góp ý>' if msg.get('qa_passed') else f'Làm lại: /raw tuchoi {n} <góp ý>')
+            lines.append(f'Duyệt: /raw duyet {n} v{msg["revision"]} · Làm lại: /raw tuchoi {n} v{msg["revision"]} <góp ý>' if msg.get('qa_passed') else f'Làm lại: /raw tuchoi {n} v{msg["revision"]} <góp ý>')
         else:
             lines.append('Bản thử chỉ để kiểm tra, không cần thao tác trên luồng RAW thật.')
         return notify('\n'.join(lines), [pack[1], pack[0]])
     if msg.get('error'):
-        retry = f' Thử lại: /raw thulai {n}' if IS_PROD else ''
+        retry = f' Thử lại: /raw thulai {n} v{msg["revision"]}' if IS_PROD and msg.get('revision') else ''
         return notify(f'{JOB} · bài {n}: lỗi khi làm bản nháp — {msg["error"][:200]}\nKhông tự chạy lại.{retry}')
     return 'none'
 
@@ -501,7 +562,7 @@ def render():
     out = f'''<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><title>{JOB}</title><style>{CSS}</style>
 <div class="banner">{JOB} · {e(overall(j, posts))} · Quyền đăng: TẮT</div><main>
 <div class="card"><h1>{e(j["title"])}</h1><p><b>Hướng hiện tại:</b> {e(j["direction"] or "(chưa có — gõ /raw huong ...)")}<br><b>Tạm dừng:</b> {"Có" if j["paused"] else "Không"} · <b>Cập nhật:</b> {vn(now())}</p>
-<p style="font-size:13px;color:#555">Lệnh trên Telegram/Zalo/WhatsApp/Viber: /raw · /raw tamdung · /raw tieptuc · /raw huong &lt;hướng&gt; · /raw duyet N · /raw tuchoi N &lt;lý do&gt; · /raw thulai N</p></div>
+<p style="font-size:13px;color:#555">Lệnh trên Telegram/Zalo/WhatsApp/Viber: /raw · /raw tamdung · /raw tieptuc · /raw huong &lt;hướng&gt; · /raw duyet N vR · /raw tuchoi N vR &lt;lý do&gt; · /raw thulai N vR</p></div>
 <div class="card"><h2>10 bài</h2><div class="scroll"><table class="posts"><tr><th>#</th><th>Ảnh</th><th>Bài</th><th>Trạng thái</th><th>Hạn</th><th>Bản xem trước</th><th>Ghi chú</th></tr>{rows}</table></div></div>
 <div class="card"><h2>Nhật ký hoạt động</h2><div class="scroll"><table>{act}</table></div></div></main>'''
     page_path().write_text(out, encoding='utf-8')
@@ -525,7 +586,7 @@ def status_text():
         extra = f' · hạn {vn(p["due"])}' if p['status'] in ('pending', 'rejected') and p['due'] else ''
         if p['status'] in ('awaiting_review', 'qa_failed', 'approved', 'rejected', 'failed') and p['folder']:
             extra += f' · v{p["revision"]}: {Path(p["folder"]) / "preview.html"}'
-        lines.append(f'- Bài {p["post"]}: {LABEL.get(p["status"], p["status"])}{extra}')
+        lines.append(f'- Bài {p["post"]} v{p["revision"]}: {LABEL.get(p["status"], p["status"])}{extra}')
     lines.append('Gần nhất (giờ VN): ' + '; '.join(f'{vn(a["at"])} {a["kind"]}{" #" + str(a["post"]) if a["post"] else ""}' for a in acts[:3]))
     lines.append(f'Màn hình trên máy: {page_path()}')
     return '\n'.join(lines)
@@ -535,22 +596,45 @@ def status_text():
 TOOLS = [
     {'name': 'raw_status', 'description': f'Xem trạng thái việc RAW ({JOB}). /raw: không truyền post (kèm màn hình trạng thái). /raw xem N: truyền post=N (kèm ảnh + bản xem trước bài N). Kết quả có dòng MEDIA: — chép nguyên văn từng dòng MEDIA: vào cuối câu trả lời, mỗi dòng riêng, không bọc định dạng.',
      'inputSchema': {'type': 'object', 'properties': {'post': {'type': 'integer', 'minimum': 1, 'maximum': 10}}, 'additionalProperties': False}},
-    {'name': 'raw_control', 'description': f'Chỉ khi chủ chiến dịch ra lệnh rõ ràng: điều khiển việc RAW ({JOB}). action: pause (/raw tamdung), resume (/raw tieptuc), direction (/raw huong <text>), approve (/raw duyet N), reject (/raw tuchoi N <lý do>), retry (/raw thulai N). Không có lệnh đăng bài.',
+    {'name': 'raw_control', 'description': f'Chỉ khi chủ chiến dịch ra lệnh rõ ràng: điều khiển việc RAW ({JOB}). action: pause, resume, direction, approve, reject, retry. approve/reject/retry cần post và expected_revision đúng phiên bản người dùng đã chọn (/raw duyet N vR). Không có lệnh đăng bài.',
      'inputSchema': {'type': 'object', 'properties': {'action': {'type': 'string', 'enum': ['pause', 'resume', 'direction', 'approve', 'reject', 'retry']},
          'post': {'type': 'integer', 'minimum': 1, 'maximum': 10}, 'text': {'type': 'string', 'maxLength': 1000},
+         'expected_revision': {'type': 'integer', 'minimum': 1, 'description': 'Phiên bản người dùng đã chọn cho approve/reject/retry; không tự lấy phiên bản mới nhất thay ý người dùng.'},
          'channel': {'type': 'string', 'enum': ['telegram', 'zalo', 'whatsapp', 'viber', 'web', 'cli'], 'description': 'Kênh chủ chiến dịch đang nhắn, lấy từ [Kênh: ...]'}},
          'required': ['action', 'channel'], 'additionalProperties': False}},
 ]
 
 
 def mcp_response(req):
-    m = req.get('method'); params = req.get('params', {}) or {}
+    m, params = mcp_protocol.validate_request(req)
+    if 'id' not in req:
+        return None
     if m == 'initialize':
-        return {'protocolVersion': params.get('protocolVersion', '2024-11-05'), 'serverInfo': {'name': 'mi-raw', 'version': '1.0.0'}, 'capabilities': {'tools': {}}}
-    if m == 'ping': return {}
-    if m == 'tools/list': return {'tools': TOOLS}
-    if m != 'tools/call': raise LookupError('Unsupported')
-    name = params.get('name'); a = params.get('arguments') or {}
+        return {'protocolVersion': mcp_protocol.validate_initialize(params), 'serverInfo': {'name': 'mi-raw', 'version': '1.1.0'}, 'capabilities': {'tools': {}}}
+    if m in ('ping', 'tools/list'):
+        if set(params) - {'_meta'}:
+            raise mcp_protocol.JsonRpcError(-32602, 'Unsupported parameters')
+        return {} if m == 'ping' else {'tools': TOOLS}
+    if m != 'tools/call':
+        raise mcp_protocol.JsonRpcError(-32601, 'Method not found')
+    if set(params) - {'name', 'arguments', '_meta'} or not isinstance(params.get('name'), str) or not isinstance(params.get('arguments', {}), dict):
+        raise mcp_protocol.JsonRpcError(-32602, 'Invalid tools/call parameters')
+    name = params['name']; a = params.get('arguments', {})
+    tool = next((item for item in TOOLS if item['name'] == name), None)
+    if tool is None:
+        raise mcp_protocol.JsonRpcError(-32602, 'Unknown tool')
+    try:
+        mcp_protocol.validate_input(a, tool['inputSchema'])
+        return call_project_tool(name, a)
+    except mcp_protocol.InputValidationError as error:
+        return mcp_protocol.tool_error(str(error))
+    except (ValueError, SystemExit) as error:
+        return mcp_protocol.tool_error('Không thực hiện: ' + str(error))
+    except Exception as error:
+        return mcp_protocol.tool_error(f'Không thực hiện ({type(error).__name__}); xem chẩn đoán cục bộ trước khi thử lại.')
+
+
+def call_project_tool(name, a):
     if name == 'raw_status':
         text = status_text()
         if a.get('post'):
@@ -563,26 +647,20 @@ def mcp_response(req):
         if act in ('approve', 'reject', 'retry') and not a.get('post'): raise ValueError('Thiếu số bài')
         if a.get('channel') not in ('telegram', 'zalo', 'whatsapp', 'viber', 'web', 'cli'):
             raise ValueError('Thiếu tham số channel — gọi lại kèm channel đúng kênh trong [Kênh: ...] (telegram/zalo/whatsapp/viber)')
-        text = control(act, a.get('post'), a.get('text'), 'chủ chiến dịch', a['channel']) + '\n\n' + status_text()
+        text = control(act, a.get('post'), a.get('text'), 'chủ chiến dịch', a['channel'], a.get('expected_revision')) + '\n\n' + status_text()
     else: raise ValueError('Unknown tool')
     return {'content': [{'type': 'text', 'text': text}]}
 
 
 def serve():
-    for line in sys.stdin:
-        try: req = json.loads(line)
-        except Exception: continue
-        if not isinstance(req, dict) or 'id' not in req: continue
-        try: out = {'result': mcp_response(req)}
-        except (ValueError, SystemExit) as err: out = {'result': {'content': [{'type': 'text', 'text': 'Không thực hiện: ' + str(err)}], 'isError': True}}
-        except Exception as err: out = {'error': {'code': -32602, 'message': type(err).__name__}}
-        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], **out}, ensure_ascii=False), flush=True)
+    mcp_protocol.serve(mcp_response)
 
 
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
     ap = argparse.ArgumentParser(); ap.add_argument('cmd'); ap.add_argument('args', nargs='*')
     ap.add_argument('--by', default='chủ chiến dịch'); ap.add_argument('--channel', default='cli'); ap.add_argument('--json', action='store_true')
+    ap.add_argument('--revision', type=int, help='Required reviewed revision for approve/reject/retry')
     o = ap.parse_args(); a = o.args
     if o.cmd == 'init': print(json.dumps(init(), ensure_ascii=False))
     elif o.cmd == 'status': print(status_text())
@@ -593,8 +671,8 @@ def main():
         r = tick(); r.pop('facts', None); print(json.dumps(r, ensure_ascii=False))
     elif o.cmd in ('pause', 'resume'): print(control(o.cmd, None, ' '.join(a) or None, o.by, o.channel))
     elif o.cmd == 'direction': print(control('direction', None, ' '.join(a), o.by, o.channel))
-    elif o.cmd in ('approve', 'retry'): print(control(o.cmd, int(a[0]), ' '.join(a[1:]) or None, o.by, o.channel))
-    elif o.cmd == 'reject': print(control('reject', int(a[0]), ' '.join(a[1:]), o.by, o.channel))
+    elif o.cmd in ('approve', 'retry'): print(control(o.cmd, int(a[0]), ' '.join(a[1:]) or None, o.by, o.channel, o.revision))
+    elif o.cmd == 'reject': print(control('reject', int(a[0]), ' '.join(a[1:]), o.by, o.channel, o.revision))
     else: raise SystemExit('Lệnh không hợp lệ')
 
 
