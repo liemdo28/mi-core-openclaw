@@ -1,19 +1,86 @@
 """Read bounded local or legacy business sources without ledger or provider writes."""
 
 import argparse
+from contextlib import closing, redirect_stdout
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 import importlib
+import importlib.util
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
+import threading
 
-import bridge
+if __package__:
+    from . import bridge
+else:
+    import bridge
+
+
+_OPTIONAL_ADAPTERS = frozenset({"google_marketing", "gbp_reply_guard"})
+_ADAPTER_LOCK = threading.RLock()
+_ADAPTER_FAILED = False
+
+
+def bounded_text(value, limit, label):
+    if (not isinstance(value, str) or not value.strip() or len(value) > limit
+            or any(ord(character) < 32 for character in value)):
+        raise ValueError(f"Invalid {label}")
+    return value
+
+
+def private_adapter(name):
+    """Load only a selected, regular private adapter before any adapter call.
+
+    These modules are trusted executable code, not a sandbox. Failed imports
+    may leave transitive state behind, so retrying in this process is blocked.
+    """
+    global _ADAPTER_FAILED
+    if name not in _OPTIONAL_ADAPTERS:
+        raise PermissionError("Unsupported private adapter")
+    with _ADAPTER_LOCK:
+        if _ADAPTER_FAILED:
+            raise RuntimeError("Restart the process after a private adapter import failure")
+        bridge.load_legacy()
+        scripts = bridge.ROOT / "scripts"
+        expected = bridge.contained_file(scripts / f"{name}.py", bridge.ROOT)
+        if not expected.is_file():
+            raise FileNotFoundError("Required private adapter is unavailable")
+        cached = sys.modules.get(name)
+        if cached is not None:
+            origin = getattr(cached, "__file__", None)
+            if not origin or Path(origin).resolve() != expected:
+                raise PermissionError("Private adapter is cached from another installation")
+            return cached
+        original_path = sys.path[:]
+        try:
+            specification = importlib.util.spec_from_file_location(name, expected)
+            if specification is None or specification.loader is None:
+                raise ImportError("Private adapter cannot be loaded")
+            module = importlib.util.module_from_spec(specification)
+            sys.modules[name] = module
+            sys.path.insert(0, str(scripts))
+            with redirect_stdout(sys.stderr):
+                specification.loader.exec_module(module)
+            if Path(module.__file__).resolve() != expected:
+                raise PermissionError("Private adapter origin changed during loading")
+            return module
+        except BaseException:
+            _ADAPTER_FAILED = True
+            sys.modules.pop(name, None)
+            raise
+        finally:
+            sys.path[:] = original_path
 
 
 def accounting(path, store, first, last):
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5) as database:
+    path = private_input(path)
+    bounded_text(store, 100, "store")
+    if type(first) is not date or type(last) is not date or last < first or (last - first).days > 92:
+        raise ValueError("Choose a bounded accounting period")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as database:
         database.execute("PRAGMA query_only=ON")
         records = database.execute(
             "SELECT business_date, status, transactions_synced FROM sync_results "
@@ -29,18 +96,22 @@ def accounting(path, store, first, last):
 
 
 def inventory(document, item):
-    observed = datetime.fromisoformat(document["observed_at"])
+    bounded_text(item, 200, "item")
+    if not isinstance(document, dict):
+        raise ValueError("Stock snapshot must be an object")
+    observed = datetime.fromisoformat(bounded_text(document.get("observed_at"), 64, "observation timestamp"))
     if observed.utcoffset() is None:
         raise ValueError("Stock snapshot requires a time zone")
     if observed > datetime.now(timezone.utc):
         raise ValueError("Stock snapshot cannot be dated in the future")
-    if not isinstance(document.get("source"), str) or not document["source"].strip():
-        raise ValueError("Stock snapshot requires a verified source reference")
-    stocks = document["stock"]
+    bounded_text(document.get("source"), 2000, "source reference")
+    stocks = document.get("stock")
     if not isinstance(stocks, list) or len(stocks) > 500:
         raise ValueError("Invalid or oversized stock snapshot")
     sites = {}
     for row in stocks:
+        if not isinstance(row, dict):
+            raise ValueError("Stock rows must be objects")
         if row.get("item") != item:
             continue
         site = row["site"]
@@ -49,29 +120,47 @@ def inventory(document, item):
         if row.get("verified") is not True or row.get("quantity") is None:
             sites[site] = {"status": "unknown"}
             continue
-        quantity = Decimal(str(row["quantity"]))
+        raw_quantity = row["quantity"]
+        if type(raw_quantity) not in (str, int, float, Decimal) or len(str(raw_quantity)) > 64:
+            raise ValueError("Invalid stock quantity")
+        try:
+            quantity = Decimal(str(raw_quantity))
+        except InvalidOperation as error:
+            raise ValueError("Invalid stock quantity") from error
         if not quantity.is_finite() or quantity < 0 or quantity > 100000000:
             raise ValueError("Invalid stock quantity")
-        unit = row["unit"]
-        if not isinstance(unit, str) or not unit.strip() or len(unit) > 50:
-            raise ValueError("Stock unit must be explicit")
+        unit = bounded_text(row.get("unit"), 50, "stock unit")
         sites[site] = {"status": "verified", "quantity": str(quantity), "unit": unit}
     return {"item": item, "source": document["source"], "observed_at": observed.isoformat(),
+            "verification_basis": "operator-approved snapshot claims; source is not independently contacted",
             "sites": {site: sites.get(site, {"status": "unknown"}) for site in ("WH", "REST")}}
 
 
 def marketing(account, brand, source):
-    bridge.load_legacy()
-    adapter = importlib.import_module("google_marketing")
-    if Path(adapter.__file__).resolve() != (bridge.ROOT / "scripts" / "google_marketing.py").resolve():
-        raise PermissionError("Marketing adapter is not the selected private adapter")
-    return adapter.report(bridge.ROOT, account, brand, source)
+    bounded_text(account, 200, "account alias")
+    bounded_text(brand, 200, "brand")
+    if not isinstance(source, str) or source not in {"website", "business_profile"}:
+        raise ValueError("Unsupported marketing source")
+    adapter = private_adapter("google_marketing")
+    with redirect_stdout(sys.stderr):
+        return adapter.report(bridge.ROOT, account, brand, source)
 
 
 def private_input(path):
+    path = Path(path).absolute()
     resolved = path.resolve()
-    if not resolved.is_relative_to(bridge.private_path("MI_PRIVATE_STATE")) or path.is_symlink() or not resolved.is_file():
+    if (resolved != path or not resolved.is_relative_to(bridge.private_path("MI_PRIVATE_STATE"))
+            or not resolved.is_file()):
         raise ValueError("Use an approved regular input file in MI_PRIVATE_STATE")
+    return resolved
+
+
+def private_output(path):
+    path = Path(path).absolute()
+    resolved = path.resolve()
+    if (resolved != path or not resolved.is_relative_to(bridge.private_path("MI_PRIVATE_STATE"))
+            or not resolved.parent.is_dir() or os.path.lexists(resolved)):
+        raise ValueError("Use a new file within MI_PRIVATE_STATE without linked parents")
     return resolved
 
 
@@ -95,7 +184,7 @@ def main():
         if args.command == "accounting":
             if args.last < args.first or (args.last - args.first).days > 92:
                 raise ValueError("Choose a bounded accounting period")
-            result = accounting(private_input(args.db), args.store, args.first, args.last)
+            result = accounting(args.db, args.store, args.first, args.last)
         elif args.command == "inventory":
             source = private_input(args.snapshot)
             if source.stat().st_size > 250000:
@@ -103,8 +192,8 @@ def main():
             result = inventory(json.loads(source.read_text(encoding="utf-8")), args.item)
         else:
             result = marketing(args.account, args.brand, args.source)
-        print(json.dumps(result, ensure_ascii=False))
-    except (OSError, KeyError, TypeError, ValueError, PermissionError, InvalidOperation, sqlite3.Error) as error:
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    except Exception as error:
         print(f"Business input rejected: {type(error).__name__}", file=sys.stderr)
         return 2
     return 0
