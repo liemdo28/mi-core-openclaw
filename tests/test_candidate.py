@@ -78,6 +78,34 @@ class CandidateTests(unittest.TestCase):
             root = candidate.provision(self.arguments(**changes))
         return root, output.getvalue()
 
+    def with_acl_diagnostics(self, operation, *args, **kwargs):
+        """Reveal bounded subprocess errors only for this synthetic test directory.
+
+        Production continues to emit fixed messages and never prints stderr. These
+        diagnostics contain ACL-command errors, not registry contents or env dumps.
+        """
+        if os.name != "nt":
+            return operation(*args, **kwargs)
+        real_run = subprocess.run
+
+        def diagnostic_run(*call_args, **call_kwargs):
+            result = real_run(*call_args, **call_kwargs)
+            checked_path = call_kwargs.get("env", {}).get("MI_CANDIDATE_REGISTRY_CHECK")
+            if checked_path and result.returncode not in (0, 21, 22):
+                self.assertTrue(Path(checked_path).resolve().is_relative_to(self.root),
+                                "ACL diagnostics must stay inside the synthetic fixture.")
+                def bounded(value, limit):
+                    if isinstance(value, bytes):
+                        value = value.decode("utf-8", errors="replace")
+                    return str(value or "")[:limit].replace(str(self.root), "<synthetic-root>")
+                self.fail("Synthetic PowerShell ACL validation failed: "
+                          f"exit={result.returncode}; stderr={bounded(result.stderr, 6000)!r}; "
+                          f"stdout={bounded(result.stdout, 1000)!r}")
+            return result
+
+        with patch.object(candidate.subprocess, "run", side_effect=diagnostic_run):
+            return operation(*args, **kwargs)
+
     def test_default_config_is_local_and_has_no_app_or_scheduler_grant(self):
         config = candidate.configuration(self.root, 28789, "http://127.0.0.1:11435", "local")
         self.assertNotIn("mcp", config)
@@ -168,7 +196,7 @@ class CandidateTests(unittest.TestCase):
     def test_valid_private_registry_is_imported_without_connecting(self):
         path = self.registry()
         with patch.object(subprocess, "Popen", side_effect=AssertionError("no connector process")) if os.name != "nt" else patch.object(candidate, "validate_servers", wraps=candidate.validate_servers):
-            servers = candidate.load_mcp_registry(path)
+            servers = self.with_acl_diagnostics(candidate.load_mcp_registry, path)
         self.assertEqual(servers["work"]["requestTimeoutMs"], 30000)
         self.assertEqual(servers["work"]["connectionTimeoutMs"], 10000)
         self.assertEqual(servers["work"]["headers"]["Authorization"], "Bearer synthetic-test-only")
@@ -176,7 +204,7 @@ class CandidateTests(unittest.TestCase):
     def test_registry_must_not_grant_other_users_read_access(self):
         path = self.registry()
         # Establish the valid private starting state before weakening this fixture.
-        candidate.load_mcp_registry(path)
+        self.with_acl_diagnostics(candidate.load_mcp_registry, path)
         if os.name == "nt":
             subprocess.run([str(candidate._windows_system() / "icacls.exe"), str(path),
                             "/grant", "*S-1-1-0:R"], capture_output=True, check=True, timeout=10)
@@ -247,7 +275,8 @@ class CandidateTests(unittest.TestCase):
 
     def test_provision_writes_private_config_and_no_live_or_secret_output(self):
         registry = self.registry()
-        root, output = self.provision(mcp_registry=registry, enable_automation=True, hosted_model="openai/test-model")
+        root, output = self.with_acl_diagnostics(self.provision, mcp_registry=registry,
+                                                enable_automation=True, hosted_model="openai/test-model")
         config = json.loads((root / "openclaw.json").read_text(encoding="utf-8"))
         self.assertNotIn("synthetic-test-only", output)
         self.assertNotIn(config["gateway"]["auth"]["token"], output)
@@ -259,7 +288,7 @@ class CandidateTests(unittest.TestCase):
             # Actual ownership/ACL checks, including entries created while elevated.
             for path in (root / "openclaw.json", root / "workspace" / "AGENTS.md",
                          root / "specialist" / "AGENTS.md"):
-                candidate._private_registry(path, path.stat())
+                self.with_acl_diagnostics(candidate._private_registry, path, path.stat())
         else:
             self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
             for path in root.rglob("*"):

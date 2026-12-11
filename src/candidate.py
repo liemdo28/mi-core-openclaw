@@ -165,10 +165,11 @@ $acl = Get-Acl -LiteralPath $env:MI_CANDIDATE_REGISTRY_CHECK
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
 if ($owner -ne $me) { exit 21 }
-if ($null -eq $acl.Access -or @($acl.Access).Count -eq 0) { exit 22 }
-foreach ($rule in $acl.Access) {
+$rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+if ($null -eq $rules -or $rules.Count -eq 0) { exit 22 }
+foreach ($rule in $rules) {
   if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) {
-    $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+    $sid = $rule.IdentityReference.Value
     if ($sid -ne $me -and $sid -ne 'S-1-5-18') { exit 22 }
   }
 }
