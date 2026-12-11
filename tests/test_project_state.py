@@ -18,7 +18,9 @@ class ProjectStateTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        # Windows temp roots may use a profile alias/junction. These state tests
+        # use the real directory; linked-path rejection is tested separately.
+        self.root = Path(self.temp.name).resolve()
         for key, value in {
             'STATE': self.root / 'state', 'EXPORT': self.root / 'export',
             'JOB': 'SYNTHETIC-PROJECT', 'NOTIFY': '', 'IS_PROD': False, 'FAKE': True,

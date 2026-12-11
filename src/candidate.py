@@ -114,10 +114,7 @@ def _windows_system():
     return Path(value) / "System32"
 
 
-def secure_state(root):
-    if os.name != "nt":
-        root.chmod(0o700)
-        return
+def _windows_user_sid():
     system = _windows_system()
     result = subprocess.run([str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"],
                             capture_output=True, text=True, check=True, timeout=10)
@@ -125,10 +122,33 @@ def secure_state(root):
     sid = rows[0][1] if rows and len(rows[0]) > 1 else ""
     if not re.fullmatch(r"S-1-(?:\d+-)+\d+", sid):
         raise CandidateError("Could not identify the Windows user SID.")
+    return sid
+
+
+def _set_windows_owner(path, sid=None):
+    """Set owner only for an entry we just created, never an imported registry.
+
+    An elevated Windows token may default new objects to Administrators ownership.
+    Inheriting a private DACL does not inherit the parent directory's owner.
+    """
+    if os.name != "nt":
+        return
+    sid = _windows_user_sid() if sid is None else sid
+    subprocess.run([str(_windows_system() / "icacls.exe"), str(path), "/setowner", f"*{sid}"],
+                   capture_output=True, check=True, timeout=10)
+
+
+def secure_state(root):
+    if os.name != "nt":
+        root.chmod(0o700)
+        return
+    system = _windows_system()
+    sid = _windows_user_sid()
     tool = str(system / "icacls.exe")
     for args in (["/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"],
                  ["/remove:g", "*S-1-3-4", "*S-1-5-32-544"]):
         subprocess.run([tool, str(root), *args], capture_output=True, check=True, timeout=10)
+    _set_windows_owner(root, sid)
 
 
 def _private_registry(path, info):
@@ -144,11 +164,12 @@ $ErrorActionPreference = 'Stop'
 $acl = Get-Acl -LiteralPath $env:MI_CANDIDATE_REGISTRY_CHECK
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-if ($owner -ne $me) { exit 1 }
+if ($owner -ne $me) { exit 21 }
+if ($null -eq $acl.Access -or @($acl.Access).Count -eq 0) { exit 22 }
 foreach ($rule in $acl.Access) {
   if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) {
     $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
-    if ($sid -ne $me -and $sid -ne 'S-1-5-18') { exit 1 }
+    if ($sid -ne $me -and $sid -ne 'S-1-5-18') { exit 22 }
   }
 }
 exit 0
@@ -158,8 +179,12 @@ exit 0
     result = subprocess.run([str(_windows_system() / "WindowsPowerShell" / "v1.0" / "powershell.exe"),
                              "-NoProfile", "-NonInteractive", "-Command", script],
                             env=env, capture_output=True, timeout=10)
-    if result.returncode:
+    if result.returncode == 21:
+        raise CandidateError("MCP registry must be owned by the current user; inherited file permissions do not establish ownership.")
+    if result.returncode == 22:
         raise CandidateError("MCP registry ACL must be owned by the current user and grant access only to that user and SYSTEM.")
+    if result.returncode:
+        raise CandidateError("Could not verify the private MCP registry ACL.")
 
 
 def _pairs(pairs):
@@ -436,6 +461,7 @@ def _write_private(path, content, owned):
     with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
         info = os.fstat(handle.fileno())
         owned[path] = (info.st_dev, info.st_ino)
+        _set_windows_owner(path)
         handle.write(content)
         handle.flush()
         os.fsync(handle.fileno())
@@ -474,6 +500,7 @@ def provision(args):
             _guard(owned, root)
             workspace.mkdir(mode=0o700)
             owned[workspace] = _identity(workspace)
+            _set_windows_owner(workspace)
             policy = SPECIALIST_POLICY if directory == "specialist" else ANALYST_POLICY if directory == "analyst" else PRIVATE_POLICY
             _write_private(workspace / "AGENTS.md", policy + "\n", owned)
         _write_private(root / "workspace" / "SOUL.md", "Be concise, practical and clear about uncertainty.\n", owned)

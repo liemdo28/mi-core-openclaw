@@ -39,6 +39,7 @@ class CandidateTests(unittest.TestCase):
         cls.base = Path(cls.private_temp.name).resolve()
         # On Windows chmod does not establish confidentiality. Exercise the actual
         # ACL helper once; child registry files inherit user/SYSTEM-only access.
+        # Their owner must still be set explicitly after creation on elevated runners.
         candidate.secure_state(cls.base)
 
     @classmethod
@@ -60,6 +61,8 @@ class CandidateTests(unittest.TestCase):
         path.write_text(raw, encoding="utf-8")
         if os.name != "nt":
             path.chmod(0o600)
+        else:
+            candidate._set_windows_owner(path)
         return path
 
     def arguments(self, **changes):
@@ -170,11 +173,15 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(servers["work"]["connectionTimeoutMs"], 10000)
         self.assertEqual(servers["work"]["headers"]["Authorization"], "Bearer synthetic-test-only")
 
-    def test_posix_registry_must_be_private(self):
-        if os.name == "nt":
-            self.skipTest("POSIX mode test; Windows registry ACL is exercised by private import tests.")
+    def test_registry_must_not_grant_other_users_read_access(self):
         path = self.registry()
-        path.chmod(0o644)
+        # Establish the valid private starting state before weakening this fixture.
+        candidate.load_mcp_registry(path)
+        if os.name == "nt":
+            subprocess.run([str(candidate._windows_system() / "icacls.exe"), str(path),
+                            "/grant", "*S-1-1-0:R"], capture_output=True, check=True, timeout=10)
+        else:
+            path.chmod(0o644)
         with self.assertRaises(candidate.CandidateError):
             candidate.load_mcp_registry(path)
 
@@ -248,7 +255,12 @@ class CandidateTests(unittest.TestCase):
         self.assertTrue(registry.exists())
         self.assertTrue((root / "specialist" / "AGENTS.md").exists())
         self.assertIn("already authorized", (root / "workspace" / "AGENTS.md").read_text())
-        if os.name != "nt":
+        if os.name == "nt":
+            # Actual ownership/ACL checks, including entries created while elevated.
+            for path in (root / "openclaw.json", root / "workspace" / "AGENTS.md",
+                         root / "specialist" / "AGENTS.md"):
+                candidate._private_registry(path, path.stat())
+        else:
             self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
             for path in root.rglob("*"):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700 if path.is_dir() else 0o600)
@@ -267,6 +279,18 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.provision()
         self.assertFalse((self.root / "candidate").exists())
+
+    def test_owner_setup_failure_happens_before_private_content_is_written(self):
+        root = self.root / "candidate"
+        root.mkdir()
+        path = root / "private.json"
+        owned = {root: candidate._identity(root)}
+        with patch.object(candidate, "_set_windows_owner", side_effect=OSError("ownership failed")):
+            with self.assertRaises(OSError):
+                candidate._write_private(path, "synthetic-private-content", owned)
+        self.assertEqual(path.read_bytes(), b"")
+        candidate._rollback(owned)
+        self.assertFalse(root.exists())
 
     def test_rollback_never_removes_foreign_file(self):
         foreign = self.root / "candidate" / "workspace" / "foreign.txt"
