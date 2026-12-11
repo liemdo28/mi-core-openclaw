@@ -5,6 +5,7 @@ Bản mã khởi đầu để audit cấu trúc trợ lý vận hành chạy tr�
 | Thành phần | Vai trò |
 | --- | --- |
 | [`src/bridge.py`](src/bridge.py) | MCP stdio giới hạn phạm vi cho kết nối đã có, tìm lịch sử, workflow mẫu và đọc Excel mẫu |
+| [`src/raw_job.py`](src/raw_job.py) | Điều phối bản nháp RAW, QA và lịch. Xem [kết quả audit sandbox](docs/raw-sandbox-audit.md). |
 | [`src/candidate.py`](src/candidate.py) | Tạo state riêng cho Gateway native, điều phối agent, memory và tuyến model tách biệt |
 | [`src/asana_export.py`](src/asana_export.py), [`src/briefing.py`](src/briefing.py) | Đọc Asana được cấp quyền và tổng hợp deadline có nguồn cho lịch native |
 | [`src/reviews.py`](src/reviews.py), [`src/candidate_health.py`](src/candidate_health.py) | Đọc lại một review trước khi soạn nháp, và kiểm tra sức khỏe có giới hạn retry |
