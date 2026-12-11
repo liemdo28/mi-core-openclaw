@@ -51,7 +51,7 @@ class ProtocolBoundaryTests(unittest.TestCase):
                 result = protocol.Session(bridge.response).handle(initialize(version))['result']
                 self.assertEqual(result['protocolVersion'], protocol.PROTOCOL_VERSION)
                 self.assertEqual(result['serverInfo']['name'], 'mi-javis')
-                self.assertEqual(result['serverInfo']['version'], '1.1.0')
+                self.assertEqual(result['serverInfo']['version'], '1.2.0')
                 self.assertRegex(result['serverInfo']['_meta']['mi/sourceDigestAtStart'], r'^[a-f0-9]{64}$')
                 self.assertEqual(result['capabilities'], {'tools': {}})
 

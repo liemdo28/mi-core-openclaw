@@ -30,7 +30,7 @@ class RuntimeInfoTests(unittest.TestCase):
             timeout=10, check=True,
         )
         info = json.loads(result.stdout)
-        self.assertEqual(info['build']['version'], '1.1.0')
+        self.assertEqual(info['build']['version'], '1.2.0')
         self.assertTrue(info['build']['source_manifest_complete'])
         self.assertFalse(info['configuration']['MI_LEGACY_ROOT']['present'])
         self.assertEqual(info['verification']['production_acceptance'], 'NOT_ESTABLISHED')

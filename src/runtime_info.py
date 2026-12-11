@@ -13,7 +13,7 @@ from pathlib import Path
 import platform
 
 
-SERVER_VERSION = '1.1.0'
+SERVER_VERSION = '1.2.0'
 _SOURCE_FILES = ('bridge.py', 'mcp_protocol.py', 'runtime_info.py')
 _PRIVATE_VARIABLES = (
     'MI_LEGACY_ROOT', 'MI_PRIVATE_STATE', 'MI_OPENCLAW_WORKSPACE',
