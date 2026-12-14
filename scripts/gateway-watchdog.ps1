@@ -31,14 +31,21 @@ function Get-GatewayReady {
     } catch { return $false }
 }
 
+function Test-GatewayLive {
+    try {
+        $reply = Invoke-RestMethod -Uri "$baseUrl/healthz" -TimeoutSec 3
+        return ($reply.ok -eq $true -and $reply.status -eq 'live')
+    } catch { return $false }
+}
+
 function Test-GatewayRpc {
     $previousState = $env:OPENCLAW_STATE_DIR
     $previousConfig = $env:OPENCLAW_CONFIG_PATH
     try {
         $env:OPENCLAW_STATE_DIR = $root
         $env:OPENCLAW_CONFIG_PATH = Join-Path $root 'openclaw.json'
-        & $OpenClawExecutable gateway call health --expect-url $wsUrl --timeout 3000 --json *> $null
-        return ($LASTEXITCODE -eq 0)
+        $response = & $OpenClawExecutable gateway call health --expect-url $wsUrl --timeout 8000 --json 2>$null
+        return ($LASTEXITCODE -eq 0 -and ($response | ConvertFrom-Json).ok -eq $true)
     } catch {
         return $false
     } finally {
@@ -52,7 +59,9 @@ function Clear-Hold { Remove-Item -LiteralPath $holdCount -Force -ErrorAction Si
 function Send-Alert([string]$Kind, [string]$Detail) {
     if (!$AlertCommand) { return 'not configured' }
     try {
+        $global:LASTEXITCODE = 0
         & $AlertCommand $Kind $Detail | Out-Null
+        if ($LASTEXITCODE -ne 0) { return "failed (exit $LASTEXITCODE)" }
         return 'sent'
     } catch {
         return ('failed (' + $_.Exception.GetType().Name + ')')
@@ -64,9 +73,11 @@ try {
     if (!$held) { Write-Output 'SKIP overlapping watchdog invocation'; exit 0 }
     if (Test-Path -LiteralPath $marker) { Write-Output 'SKIP maintenance'; exit 0 }
 
-    if (Get-GatewayReady) {
-        if (Test-GatewayRpc) {
-            Clear-Hold
+    $ready = Get-GatewayReady
+    $rpc = Test-GatewayRpc
+    if ($ready -or $rpc -or (Test-GatewayLive)) {
+        Clear-Hold
+        if ($ready -and $rpc) {
             Write-Output 'PASS readiness and RPC'
             if (Test-Path -LiteralPath $alerted) {
                 $sent = Send-Alert 'recovered' "port $Port"
@@ -79,36 +90,55 @@ try {
             }
             exit 0
         }
-        Write-Output 'DEGRADED ready endpoint passed but RPC failed'
+        if ($rpc) {
+            Write-Output 'DEGRADED readiness failed; RPC passed; Gateway is responsive'
+        } elseif ($ready) {
+            Write-Output 'DEGRADED ready endpoint passed but RPC failed; Gateway is responsive'
+        } else {
+            Write-Output 'DEGRADED liveness passed; readiness and RPC failed; Gateway is responsive'
+        }
         exit 2
     }
 
     $listener = Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object LocalPort -EQ $Port
     $portArgument = '(?:^|\s)--port(?:=|\s+)"?' + $Port + '"?(?:\s|$)'
-    $existing = Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
+    $existing = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
         $_.CommandLine -match '\bgateway\b' -and $_.CommandLine -match $portArgument
-    }
+    })
     if ($listener) {
-        Clear-Hold
-        $rpc = if (Test-GatewayRpc) { 'RPC passed' } else { 'RPC failed' }
-        Write-Output "DEGRADED readiness failed; $rpc; existing listener, holding launch"
-        exit 2
+        $owners = @($listener.OwningProcess | Sort-Object -Unique)
+        $existing = @($existing | Where-Object { $owners.Count -eq 1 -and $_.ProcessId -eq $owners[0] })
+        if ($existing.Count -ne 1) {
+            Clear-Hold
+            Write-Output 'DEGRADED listener ownership unclear; holding launch'
+            exit 2
+        }
     }
     if ($existing) {
+        if ($existing.Count -ne 1 -or !$existing[0].CreationDate) {
+            Clear-Hold
+            Write-Output 'DEGRADED Gateway process identity unclear; holding launch'
+            exit 2
+        }
+        $process = $existing[0]
+        $identity = '{0}:{1:o}' -f $process.ProcessId, $process.CreationDate
         $count = 0
         if (Test-Path -LiteralPath $holdCount) {
-            [void][int]::TryParse((Get-Content -LiteralPath $holdCount -Raw).Trim(), [ref]$count)
+            try {
+                $previousHold = Get-Content -LiteralPath $holdCount -Raw | ConvertFrom-Json
+                if ($previousHold.identity -eq $identity) { $count = [int]$previousHold.count }
+            } catch { $count = 0 }
         }
         $count++
-        Set-Content -LiteralPath $holdCount -Value $count -Encoding ascii
-        Write-Output "DEGRADED existing Gateway process; holding launch ($count)"
+        @{identity = $identity; count = $count} | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath $holdCount -Encoding ascii
+        Write-Output "DEGRADED Gateway probes failed; holding launch ($count)"
         if ($count -ge $AlertAfter -and !(Test-Path -LiteralPath $alerted)) {
-            $ids = ($existing | ForEach-Object { $_.ProcessId }) -join ','
-            $sent = Send-Alert 'stuck' "port $Port closed for $count checks; pid $ids"
-            if ($sent -eq 'sent' -or $sent -eq 'not configured') {
+            $sent = Send-Alert 'stuck' "readiness, liveness and RPC failed for $count checks; port $Port; pid $($process.ProcessId)"
+            if ($sent -eq 'sent') {
                 Set-Content -LiteralPath $alerted -Value $count -Encoding ascii
             }
-            Write-Output "ALERT port closed with Gateway process present for $count checks; notice $sent"
+            Write-Output "ALERT unresponsive Gateway process for $count checks; notice $sent"
         }
         exit 2
     }

@@ -2,11 +2,19 @@
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+import os
+from pathlib import Path
 import re
 import sqlite3
+import sys
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
+
+if __package__:
+    from . import mcp_protocol
+else:
+    import mcp_protocol
 
 
 FIELDS = 'gid,name,notes,due_at,permalink_url,projects.gid,assignee.gid'
@@ -73,11 +81,18 @@ class AuditWriter:
         if not isinstance(task, str) or not GID.fullmatch(task):
             raise ValueError('Invalid task GID')
         item = self.api('GET', f'/tasks/{task}')['data']
-        if item['gid'] != task or item['name'] != name or self.project not in {p['gid'] for p in item['projects']}:
+        if (item['gid'] != task or item['name'] != name
+                or {project['gid'] for project in item['projects']} != {self.project}):
             raise PermissionError('Task does not match the receipt and approved project')
-        if item.get('assignee'):
-            raise PermissionError('Audit task has an assignee')
+        if 'assignee' not in item or item['assignee'] is not None:
+            raise PermissionError('Audit task must be verified unassigned')
         return item
+
+    def _principal(self):
+        principal = self.api('GET', '/users/me', params={'opt_fields': 'gid'})['data'].get('gid')
+        if not isinstance(principal, str) or not GID.fullmatch(principal):
+            raise PermissionError('Asana account could not be verified')
+        return principal
 
     def _find(self, name):
         matches, offset = [], None
@@ -116,16 +131,21 @@ class AuditWriter:
             notes += ' Update verified on the same task.'
         wanted = {'notes': notes, 'due_at': due}
         with closing(sqlite3.connect(self.receipt_db, timeout=35)) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS audit(run TEXT PRIMARY KEY, project TEXT NOT NULL, gid TEXT, receipt TEXT)')
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT project,gid,receipt FROM audit WHERE run=?', (run_id,)).fetchone()
-            if row and row[0] != self.project:
-                raise PermissionError('Run ID is already bound to another project')
+            db.execute('CREATE TABLE IF NOT EXISTS audit('
+                       'run TEXT PRIMARY KEY, project TEXT NOT NULL, principal TEXT, gid TEXT, receipt TEXT)')
+            if not any(column[1] == 'principal' for column in db.execute('PRAGMA table_info(audit)')):
+                db.execute('ALTER TABLE audit ADD COLUMN principal TEXT')
+            principal = self._principal()
+            row = db.execute('SELECT project,gid,receipt,principal FROM audit WHERE run=?', (run_id,)).fetchone()
+            if row and (row[0] != self.project or row[3] != principal):
+                raise PermissionError('Run ID is not bound to this project and authenticated Asana account')
             if operation == 'create':
                 if row is None:
                     if self._find(name):
                         raise UncertainWrite('Matching task already exists; operator reconciliation required')
-                    db.execute('INSERT INTO audit(run,project) VALUES(?,?)', (run_id, self.project))
+                    db.execute('INSERT INTO audit(run,project,principal) VALUES(?,?,?)',
+                               (run_id, self.project, principal))
                     db.commit()  # Durable reservation before any request might be sent.
                     db.execute('BEGIN IMMEDIATE')
                     try:
@@ -182,63 +202,54 @@ TOOL = {
         'properties': {
             'operation': {'type': 'string', 'enum': ['create', 'update']},
             'run_id': {'type': 'string', 'pattern': RUN.pattern},
-            'due_at': {'type': 'string', 'format': 'date-time'},
+            'due_at': {'type': 'string', 'description': 'ISO 8601 date-time with an offset', 'maxLength': 40},
         },
     },
 }
 
 
-def main():
-    import os
-    from pathlib import Path
-    import sys
+def configured_writer():
+    project = os.environ.get('MI_ASANA_APPROVED_TEST_PROJECT', '')
+    if not GID.fullmatch(project):
+        raise PermissionError('An approved Asana test project is required')
+    directory = Path(os.environ['MI_ASANA_AUDIT_STATE']).resolve(strict=True)
+    if not directory.is_dir():
+        raise ValueError('Audit state must be a private directory')
+    legacy = Path(os.environ['MI_LEGACY_ROOT']).resolve(strict=True)
+    sys.path.insert(0, str(legacy / 'scripts'))
+    try:
+        api = AsanaAPI(legacy, os.environ['MI_ASANA_AUDIT_ACCOUNT'])
+    finally:
+        sys.path.pop(0)
+    return AuditWriter(api, directory / 'asana-task-receipts.sqlite', project)
 
-    sys.stdout.reconfigure(encoding='utf-8')
-    writer = None
-    for line in sys.stdin:
-        try:
-            request = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(request, dict) or 'id' not in request:
-            continue
-        reply = {'jsonrpc': '2.0', 'id': request['id']}
-        method = request.get('method')
-        params = request.get('params', {})
-        try:
-            if method == 'initialize':
-                result = {'protocolVersion': params.get('protocolVersion', '2025-11-25'),
-                          'serverInfo': {'name': 'mi-asana-audit', 'version': '0.1.0'}, 'capabilities': {'tools': {}}}
-            elif method == 'tools/list':
-                result = {'tools': [TOOL]}
-            elif method == 'ping':
-                result = {}
-            elif method == 'tools/call' and params.get('name') == TOOL['name']:
-                arguments = params.get('arguments') or {}
-                approved_run = os.environ.get('MI_ASANA_APPROVED_RUN_ID', '')
-                if not isinstance(arguments, dict) or not RUN.fullmatch(approved_run) or arguments.get('run_id') != approved_run:
-                    raise PermissionError('The operator must explicitly approve this audit run ID')
-                if writer is None:
-                    project = os.environ.get('MI_ASANA_APPROVED_TEST_PROJECT', '')
-                    if not GID.fullmatch(project):
-                        raise PermissionError('An approved Asana test project is required')
-                    directory = Path(os.environ['MI_ASANA_AUDIT_STATE']).resolve(strict=True)
-                    if not directory.is_dir():
-                        raise ValueError('Audit state must be a private directory')
-                    legacy = Path(os.environ['MI_LEGACY_ROOT']).resolve(strict=True)
-                    sys.path.insert(0, str(legacy / 'scripts'))
-                    writer = AuditWriter(AsanaAPI(legacy, os.environ['MI_ASANA_AUDIT_ACCOUNT']),
-                                         directory / 'asana-task-receipts.sqlite', project)
-                receipt = writer.run(**arguments)
-                result = {'content': [{'type': 'text', 'text': json.dumps(receipt, ensure_ascii=False)}]}
-            else:
-                raise ValueError('Unsupported audit request')
-            reply['result'] = result
-        except (PermissionError, ValueError, TypeError, RuntimeError, OSError, KeyError, sqlite3.Error) as error:
-            reply['result'] = {'isError': True, 'content': [{'type': 'text',
-                               'text': str(error) if isinstance(error, UncertainWrite) else type(error).__name__}]}
-        print(json.dumps(reply, ensure_ascii=False), flush=True)
+
+def response(request):
+    method, params = mcp_protocol.validate_request(request)
+    if method == 'initialize':
+        return {'protocolVersion': mcp_protocol.validate_initialize(params),
+                'serverInfo': {'name': 'mi-asana-audit', 'version': '0.2.0'},
+                'capabilities': {'tools': {}}}
+    if method in ('ping', 'tools/list'):
+        if set(params) - {'_meta'}:
+            raise mcp_protocol.JsonRpcError(-32602, 'Unexpected parameters')
+        return {} if method == 'ping' else {'tools': [TOOL]}
+    if method != 'tools/call':
+        raise mcp_protocol.JsonRpcError(-32601, 'Method not found')
+    if set(params) - {'name', 'arguments', '_meta'} or params.get('name') != TOOL['name']:
+        raise mcp_protocol.JsonRpcError(-32602, 'Unknown tool or invalid tool call')
+    try:
+        arguments = params.get('arguments', {})
+        mcp_protocol.validate_input(arguments, TOOL['inputSchema'])
+        approved_run = os.environ.get('MI_ASANA_APPROVED_RUN_ID', '')
+        if not RUN.fullmatch(approved_run) or arguments['run_id'] != approved_run:
+            raise PermissionError('The operator must explicitly approve this audit run ID')
+        instant(arguments['due_at'])
+        receipt = configured_writer().run(**arguments)
+        return {'content': [{'type': 'text', 'text': json.dumps(receipt, ensure_ascii=False)}]}
+    except (PermissionError, ValueError, TypeError, RuntimeError, OSError, KeyError, sqlite3.Error) as error:
+        return mcp_protocol.tool_error(str(error) if isinstance(error, UncertainWrite) else type(error).__name__)
 
 
 if __name__ == '__main__':
-    main()
+    mcp_protocol.serve(response)

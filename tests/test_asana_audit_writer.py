@@ -1,23 +1,31 @@
+import os
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
-from src.asana_audit_writer import AuditWriter, UncertainWrite
+from src.asana_audit_writer import AuditWriter, UncertainWrite, response
+from src.mcp_protocol import Session
 
 
 class FakeAsana:
     def __init__(self, create_committed=True, update_committed=False):
         self.create_committed = create_committed
         self.update_committed = update_committed
+        self.principal = '864'
         self.items = []
         self.calls = []
 
     def __call__(self, method, route, *, data=None, params=None):
         self.calls.append(method)
+        if route == '/users/me':
+            return {'data': {'gid': self.principal}}
         if method == 'POST':
             if self.create_committed:
                 self.items.append({**data, 'gid': '413', 'permalink_url': 'https://example.invalid/413',
-                                   'projects': [{'gid': '512'}]})
+                                   'projects': [{'gid': '512'}], 'assignee': None})
             raise UncertainWrite('lost response')
         if method == 'PUT':
             if self.update_committed or self.calls.count('PUT') > 1:
@@ -78,3 +86,51 @@ class AuditWriterTest(unittest.TestCase):
             with self.assertRaises(UncertainWrite):
                 writer.run('create', 'test-731', self.due)
         self.assertNotIn('POST', api.calls)
+
+    def test_multihomed_task_cannot_be_updated(self):
+        api = FakeAsana()
+        writer = AuditWriter(api, self.db, '512')
+        writer.run('create', 'test-731', self.due)
+        api.items[0]['projects'].append({'gid': '513'})
+        with self.assertRaises(PermissionError):
+            writer.run('update', 'test-731', self.new_due)
+        self.assertNotIn('PUT', api.calls)
+
+    def test_another_authenticated_account_cannot_reuse_receipt(self):
+        api = FakeAsana()
+        writer = AuditWriter(api, self.db, '512')
+        writer.run('create', 'test-731', self.due)
+        api.principal = '865'
+        with self.assertRaises(PermissionError):
+            writer.run('update', 'test-731', self.new_due)
+        self.assertNotIn('PUT', api.calls)
+
+    def test_legacy_unbound_receipt_requires_new_run_and_is_preserved(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('CREATE TABLE audit(run TEXT PRIMARY KEY, project TEXT NOT NULL, gid TEXT, receipt TEXT)')
+            db.execute('INSERT INTO audit VALUES (?, ?, ?, ?)', ('old-731', '512', '410', '{}'))
+        api = FakeAsana()
+        writer = AuditWriter(api, self.db, '512')
+        with self.assertRaises(PermissionError):
+            writer.run('update', 'old-731', self.new_due)
+        self.assertNotIn('PUT', api.calls)
+        writer.run('create', 'new-731', self.due)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute('SELECT gid,principal FROM audit WHERE run=?', ('old-731',)).fetchone(),
+                             ('410', None))
+
+    def test_writer_uses_shared_handshake_and_schema(self):
+        session = Session(response)
+        call = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                'params': {'name': 'mi_asana_audit_task', 'arguments': {'operation': 'create',
+                           'run_id': 'test-731', 'due_at': self.due, 'extra': 'unexpected'}}}
+        self.assertEqual(session.handle(call)['error']['code'], -32000)
+        started = session.handle({'jsonrpc': '2.0', 'id': 2, 'method': 'initialize',
+                                  'params': {'protocolVersion': '2025-11-25', 'capabilities': {},
+                                             'clientInfo': {'name': 'test', 'version': '1'}}})
+        self.assertEqual(started['result']['serverInfo']['version'], '0.2.0')
+        session.handle({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+        with patch.dict(os.environ, {'MI_ASANA_APPROVED_RUN_ID': 'test-731'}):
+            with patch('src.asana_audit_writer.configured_writer') as build:
+                self.assertTrue(session.handle(call)['result']['isError'])
+                build.assert_not_called()
