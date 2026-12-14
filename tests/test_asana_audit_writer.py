@@ -105,6 +105,22 @@ class AuditWriterTest(unittest.TestCase):
             writer.run('update', 'test-731', self.new_due)
         self.assertNotIn('PUT', api.calls)
 
+    def test_read_returns_same_task_after_create_and_update_without_writing(self):
+        api = FakeAsana(update_committed=True)
+        writer = AuditWriter(api, self.db, '512')
+        created = writer.run('create', 'test-731', self.due)
+        first_read = writer.run('read', 'test-731')
+        updated = writer.run('update', 'test-731', self.new_due)
+        final_read = writer.run('read', 'test-731')
+        self.assertEqual({created['gid'], first_read['gid'], updated['gid'], final_read['gid']}, {'413'})
+        self.assertEqual(first_read['due_at'], created['due_at'])
+        self.assertEqual(final_read['due_at'], updated['due_at'])
+        self.assertEqual(final_read['stage'], 'read')
+        self.assertEqual(api.calls.count('POST'), 1)
+        self.assertEqual(api.calls.count('PUT'), 1)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertIn('"stage": "updated"', db.execute('SELECT receipt FROM audit').fetchone()[0])
+
     def test_legacy_unbound_receipt_requires_new_run_and_is_preserved(self):
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute('CREATE TABLE audit(run TEXT PRIMARY KEY, project TEXT NOT NULL, gid TEXT, receipt TEXT)')
@@ -128,7 +144,7 @@ class AuditWriterTest(unittest.TestCase):
         started = session.handle({'jsonrpc': '2.0', 'id': 2, 'method': 'initialize',
                                   'params': {'protocolVersion': '2025-11-25', 'capabilities': {},
                                              'clientInfo': {'name': 'test', 'version': '1'}}})
-        self.assertEqual(started['result']['serverInfo']['version'], '0.2.0')
+        self.assertEqual(started['result']['serverInfo']['version'], '0.3.0')
         session.handle({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
         with patch.dict(os.environ, {'MI_ASANA_APPROVED_RUN_ID': 'test-731'}):
             with patch('src.asana_audit_writer.configured_writer') as build:

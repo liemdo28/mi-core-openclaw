@@ -114,17 +114,23 @@ class AuditWriter:
             raise UncertainWrite('More than one matching task; operator reconciliation required')
         return matches[0] if matches else None
 
-    def _record(self, db, run, stage, item):
+    def _receipt(self, run, stage, item):
         receipt = {key: item.get(key) for key in ('gid', 'permalink_url', 'name', 'due_at')}
         receipt.update(run_id=run, stage=stage, project_gid=self.project)
+        return receipt
+
+    def _record(self, db, run, stage, item):
+        receipt = self._receipt(run, stage, item)
         db.execute('UPDATE audit SET gid=?, receipt=? WHERE run=?', (item['gid'], json.dumps(receipt), run))
         db.commit()
         return receipt
 
-    def run(self, operation, run_id, due_at):
-        if operation not in ('create', 'update') or not isinstance(run_id, str) or not RUN.fullmatch(run_id):
+    def run(self, operation, run_id, due_at=None):
+        if operation not in ('create', 'read', 'update') or not isinstance(run_id, str) or not RUN.fullmatch(run_id):
             raise ValueError('Invalid audit operation or run ID')
-        due = instant(due_at)
+        if operation == 'read' and due_at is not None:
+            raise ValueError('The read operation does not accept a due time')
+        due = None if operation == 'read' else instant(due_at)
         name = 'MI-AUDIT-TASK-' + run_id
         notes = 'Synthetic Mi Javis acceptance test.'
         if operation == 'update':
@@ -140,6 +146,10 @@ class AuditWriter:
             row = db.execute('SELECT project,gid,receipt,principal FROM audit WHERE run=?', (run_id,)).fetchone()
             if row and (row[0] != self.project or row[3] != principal):
                 raise PermissionError('Run ID is not bound to this project and authenticated Asana account')
+            if operation == 'read':
+                if not row or not row[1] or not row[2]:
+                    raise ValueError('Read requires a reconciled task receipt')
+                return self._receipt(run_id, 'read', self._read(row[1], name))
             if operation == 'create':
                 if row is None:
                     if self._find(name):
@@ -195,12 +205,13 @@ class AuditWriter:
 
 TOOL = {
     'name': 'mi_asana_audit_task',
-    'description': 'Create or update a synthetic audit task in the single Asana test project approved by the operator.',
+    'description': ('Create, read back, or update the single synthetic Asana task for an approved audit run. '
+                    'Read uses the task ID already recorded for the run. Create and update require due_at.'),
     'inputSchema': {
         'type': 'object', 'additionalProperties': False,
-        'required': ['operation', 'run_id', 'due_at'],
+        'required': ['operation', 'run_id'],
         'properties': {
-            'operation': {'type': 'string', 'enum': ['create', 'update']},
+            'operation': {'type': 'string', 'enum': ['create', 'read', 'update']},
             'run_id': {'type': 'string', 'pattern': RUN.pattern},
             'due_at': {'type': 'string', 'description': 'ISO 8601 date-time with an offset', 'maxLength': 40},
         },
@@ -228,8 +239,11 @@ def response(request):
     method, params = mcp_protocol.validate_request(request)
     if method == 'initialize':
         return {'protocolVersion': mcp_protocol.validate_initialize(params),
-                'serverInfo': {'name': 'mi-asana-audit', 'version': '0.2.0'},
-                'capabilities': {'tools': {}}}
+                'serverInfo': {'name': 'mi-asana-audit', 'version': '0.3.0'},
+                'capabilities': {'tools': {}},
+                'instructions': ('In OpenClaw Code Mode, search the catalog for mi_asana_audit_task and call the '
+                                 'matching MCP handle. Use one approved run ID for create, read, update, and read. '
+                                 'Compare task IDs and due times after each step. Supply due_at only for writes.')}
     if method in ('ping', 'tools/list'):
         if set(params) - {'_meta'}:
             raise mcp_protocol.JsonRpcError(-32602, 'Unexpected parameters')
@@ -244,7 +258,11 @@ def response(request):
         approved_run = os.environ.get('MI_ASANA_APPROVED_RUN_ID', '')
         if not RUN.fullmatch(approved_run) or arguments['run_id'] != approved_run:
             raise PermissionError('The operator must explicitly approve this audit run ID')
-        instant(arguments['due_at'])
+        if arguments['operation'] == 'read':
+            if 'due_at' in arguments:
+                raise ValueError('The read operation does not accept a due time')
+        else:
+            instant(arguments.get('due_at'))
         receipt = configured_writer().run(**arguments)
         return {'content': [{'type': 'text', 'text': json.dumps(receipt, ensure_ascii=False)}]}
     except (PermissionError, ValueError, TypeError, RuntimeError, OSError, KeyError, sqlite3.Error) as error:

@@ -14,6 +14,19 @@ Trong cấu hình MCP cục bộ, đặt chương trình là Python và truyền
 
 Python của cầu nối cần các phụ thuộc do adapter Mi cũ yêu cầu. `requirements-fixture.txt` chỉ dành cho Excel mẫu. Tạo fixture tổng hợp dành cho test với sheet `Chi phi`, cột A/B chứa tên hạng mục và số tiền, ô `A2` là `Van phong` và `B2` là số nguyên. So sánh phản hồi với dữ liệu của chính fixture đã dùng.
 
+## Asana Writer trong Code Mode của main
+
+Dùng handle từ catalog. OpenClaw chuyển tên gốc của công cụ MCP thành tên hàm trong Code Mode.
+
+```javascript
+const matches = await catalog.search("mi_asana_audit_task", { limit: 8 });
+const writers = matches.filter(tool => tool.source === "mcp" && tool.toolName === "mi_asana_audit_task");
+if (writers.length !== 1) throw new Error("Expected one Asana audit writer");
+return await writers[0]({ operation: "read", run_id: "the-approved-run" });
+```
+
+Nghiệm thu trong project thử đã duyệt theo thứ tự tạo → đọc → cập nhật → đọc lại. Giữ một run ID, đặt hạn có offset cho hai lần ghi và đối chiếu cùng task ID cùng hạn UTC ở từng lần đọc. Lưu biên nhận tạo, biên nhận cập nhật và trace của phiên main. Khi chưa rõ một thao tác ghi đã thành công hay chưa, đối chiếu sổ biên nhận và Asana trước khi gọi lại.
+
 ## Kiểm tra bản mã trước khi đưa vào runtime
 
 Chạy bộ kiểm thử tổng hợp và xem danh mục khả năng:
