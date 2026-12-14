@@ -27,6 +27,12 @@ return await writers[0]({ operation: "read", run_id: "the-approved-run" });
 
 Nghiệm thu trong project thử đã duyệt theo thứ tự tạo → đọc → cập nhật → đọc lại. Giữ một run ID, đặt hạn có offset cho hai lần ghi và đối chiếu cùng task ID cùng hạn UTC ở từng lần đọc. Lưu biên nhận tạo, biên nhận cập nhật và trace của phiên main. Khi chưa rõ một thao tác ghi đã thành công hay chưa, đối chiếu sổ biên nhận và Asana trước khi gọi lại.
 
+## Nghiệm thu Gmail Send trong Code Mode của main
+
+Đăng ký `src/gmail_audit_sender.py` làm server MCP stdio riêng và chỉ cấp tool `mi_gmail_audit_send` trong thời gian nghiệm thu. Cấu hình riêng cung cấp `MI_LEGACY_ROOT`, `MI_GMAIL_AUDIT_STATE` (thư mục riêng đã có), `MI_GMAIL_AUDIT_ACCOUNT` và một `MI_GMAIL_APPROVED_RUN_ID` mới được owner duyệt. Gmail Send và Gmail Read dùng hai grant riêng của cùng một hộp thư.
+
+Trong Code Mode, tìm `mi_gmail_audit_send` bằng `catalog.search`, lọc đúng tên tool gốc và gọi đúng một handle với `run_id`. Adapter dùng tiêu đề `MI-GMAIL-SEND-AUDIT-<run_id>` và nội dung thử cố định. Tra tiêu đề đó với `in:inbox` qua Gmail Read và đối chiếu ID thư cùng nhãn `INBOX`. Khi chưa rõ kết quả gửi, dùng truy vấn đối chiếu vì reservation đã chặn gửi lại. Lưu biên nhận và ID nội bộ, sau đó gỡ server thử khỏi cấu hình.
+
 ## Kiểm tra bản mã trước khi đưa vào runtime
 
 Chạy bộ kiểm thử tổng hợp và xem danh mục khả năng:
